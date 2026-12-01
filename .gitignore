@@ -16,3 +16,11 @@ node_modules/
 __pycache__/
 .venv/
 venv/
+
+# Go build / simulation artifacts
+/gpuweb
+/selftest
+/runs/
+/snapshots/
+*.test
+*.out

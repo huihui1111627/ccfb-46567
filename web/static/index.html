@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>GPU 显存缓存分配器 · 可视化</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2330; --line: #2b3444;
+    --text: #e6edf3; --muted: #8b97a7; --accent: #4493f8; --good: #3fb950;
+    --warn: #d29922; --bad: #f85149; --pending: #a371f7;
+    --used: #4493f8; --free: #238636; --pool0: #1f6feb; --pool1: #db61a2;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+    font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif; }
+  header { padding:14px 22px; border-bottom:1px solid var(--line); display:flex;
+    align-items:center; gap:14px; flex-wrap:wrap; background:var(--panel); }
+  header h1 { font-size:16px; margin:0; font-weight:600; }
+  header .sub { color:var(--muted); font-size:12px; }
+  .wrap { padding:18px 22px; display:grid; gap:16px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .panel h2 { font-size:13px; margin:0 0 12px; color:var(--muted); text-transform:uppercase; letter-spacing:.5px; }
+  .controls { display:flex; gap:12px; flex-wrap:wrap; align-items:end; }
+  .field { display:flex; flex-direction:column; gap:5px; }
+  .field label { font-size:11px; color:var(--muted); }
+  select,input { background:var(--panel2); border:1px solid var(--line); color:var(--text);
+    border-radius:7px; padding:7px 9px; font-size:13px; min-width:96px; }
+  button { background:var(--accent); border:0; color:#fff; border-radius:7px;
+    padding:8px 18px; font-size:13px; font-weight:600; cursor:pointer; }
+  button:hover { filter:brightness(1.1); }
+  button.ghost { background:var(--panel2); border:1px solid var(--line); }
+  .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; }
+  .card { background:var(--panel2); border:1px solid var(--line); border-radius:9px; padding:12px 14px; }
+  .card .k { font-size:11px; color:var(--muted); }
+  .card .v { font-size:20px; font-weight:650; margin-top:3px; font-variant-numeric:tabular-nums; }
+  .card .v small { font-size:12px; color:var(--muted); font-weight:400; }
+  .good { color:var(--good); } .warn { color:var(--warn); } .bad { color:var(--bad); } .pend { color:var(--pending); }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th,td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--line); font-variant-numeric:tabular-nums; }
+  th { color:var(--muted); font-weight:500; }
+  .legend { display:flex; gap:16px; flex-wrap:wrap; font-size:12px; color:var(--muted); margin-bottom:10px; }
+  .legend span { display:inline-flex; align-items:center; gap:6px; }
+  .swatch { width:13px; height:13px; border-radius:3px; display:inline-block; }
+  /* memory strip */
+  .strip { position:relative; width:100%; border-radius:7px; overflow:hidden; background:#0a0e14;
+    border:1px solid var(--line); }
+  .seg-row { display:flex; width:100%; border-bottom:1px solid rgba(255,255,255,.05); min-height:26px; }
+  .blk { height:100%; min-width:0; position:relative; border-right:1px solid rgba(0,0,0,.35);
+    cursor:pointer; transition:filter .1s; }
+  .blk:hover { filter:brightness(1.35); z-index:2; }
+  .blk.used { background:linear-gradient(180deg,#58a6ff,#1f6feb); }
+  .blk.free { background:repeating-linear-gradient(45deg,#1a3a24,#1a3a24 5px,#173020 5px,#173020 10px); }
+  .blk.pending { background:repeating-linear-gradient(45deg,#3d2a5e,#3d2a5e 5px,#33234f 5px,#33234f 10px); }
+  .blk.arena::after { content:""; position:absolute; inset:0; box-shadow:inset 0 0 0 1px rgba(163,113,247,.5); }
+  .tooltip { position:fixed; pointer-events:none; background:#0a0e14; border:1px solid var(--line);
+    border-radius:8px; padding:10px 12px; font-size:12px; z-index:50; max-width:300px;
+    display:none; box-shadow:0 8px 24px rgba(0,0,0,.5); }
+  .tooltip b { color:var(--accent); }
+  /* timeline */
+  .timeline { display:flex; align-items:center; gap:12px; }
+  input[type=range] { flex:1; accent-color:var(--accent); }
+  .oom { background:#2d1618; border:1px solid #5c2226; }
+  .oom pre { white-space:pre-wrap; word-break:break-word; font-size:11px; color:#ffb3ad; max-height:280px; overflow:auto; }
+  .muted { color:var(--muted); }
+  .tag-pool { font-size:10px; padding:1px 6px; border-radius:10px; }
+  .tag-pool.small { background:rgba(31,111,235,.2); color:#79b8ff; }
+  .tag-pool.large { background:rgba(219,97,162,.2); color:#ff9bce; }
+  .stepbadge { background:var(--panel2); border:1px solid var(--line); border-radius:6px; padding:2px 8px; }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width:900px){ .two{grid-template-columns:1fr;} }
+</style>
+</head>
+<body>
+<header>
+  <h1>🐟 海洋牧场 · GPU 显存缓存分配器</h1>
+  <span class="sub">释放缓存复用 · 大小池隔离 · 多流事件同步 · Step Arena · OOM 快照</span>
+</header>
+
+<div class="wrap">
+  <div class="panel">
+    <div class="controls">
+      <div class="field"><label>模型负载</label>
+        <select id="profile">
+          <option value="llm">LLM 大模型（大权重 + 长激活）</option>
+          <option value="cnn">CNN 卷积网络（大量中等临时块）</option>
+          <option value="moe" selected>MoE 混合专家（巨型专家权重 + 海量小张量）</option>
+          <option value="micro">Micro 小模型（极致小分配抖动）</option>
+        </select>
+      </div>
+      <div class="field"><label>随机种子</label><input id="seed" type="number" value="42" /></div>
+      <div class="field"><label>训练步数</label><input id="steps" type="number" value="8" min="1" max="40" /></div>
+      <div class="field"><label>并行流数</label><input id="streams" type="number" value="4" min="1" max="8" /></div>
+      <div class="field"><label>显卡容量 (GiB)</label><input id="cap" type="number" value="128" /></div>
+      <div class="field"><label>进程上限 (MiB,0=不限)</label><input id="pcap" type="number" value="0" /></div>
+      <div class="field"><label>缓存上限 (MiB)</label><input id="mcache" type="number" value="2048" /></div>
+      <button id="run">▶ 运行仿真</button>
+      <button id="oomDemo" class="ghost">💥 演示 OOM</button>
+    </div>
+  </div>
+
+  <div id="oomPanel" class="panel oom" style="display:none">
+    <h2 style="color:var(--bad)">OOM 详细占用分析</h2>
+    <div id="oomBody"></div>
+  </div>
+
+  <div class="panel">
+    <h2>实时指标 · 缓存分配器 vs 朴素直接申请</h2>
+    <div class="grid4" id="cards"></div>
+  </div>
+
+  <div class="two">
+    <div class="panel">
+      <h2>缓存分配器</h2>
+      <div id="cachedStats"></div>
+    </div>
+    <div class="panel">
+      <h2>朴素做法（每次直接 cudaMalloc / cudaFree）</h2>
+      <div id="naiveStats"></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>显存段分布（每段内每个块的归属与状态）</h2>
+    <div class="legend">
+      <span><i class="swatch" style="background:linear-gradient(180deg,#58a6ff,#1f6feb)"></i>使用中 used</span>
+      <span><i class="swatch" style="background:repeating-linear-gradient(45deg,#1a3a24,#1a3a24 5px,#173020 5px,#173020 10px)"></i>空闲缓存 free（可复用）</span>
+      <span><i class="swatch" style="background:repeating-linear-gradient(45deg,#3d2a5e,#3d2a5e 5px,#33234f 5px,#33234f 10px)"></i>等待流事件 pending</span>
+      <span><i class="swatch tag-pool small" style="width:auto">small</i> 小池</span>
+      <span><i class="swatch tag-pool large" style="width:auto">large</i> 大池</span>
+    </div>
+    <div id="strip" class="strip"><div class="muted" style="padding:30px;text-align:center">点击「运行仿真」加载显存分布…</div></div>
+  </div>
+
+  <div class="panel">
+    <h2>时间轴回放</h2>
+    <div class="timeline">
+      <span class="stepbadge" id="framePos">0 / 0</span>
+      <input id="scrub" type="range" min="0" max="0" value="0" />
+      <button id="play" class="ghost">▶ 播放</button>
+      <span class="muted" id="opDesc"></span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>段明细（最大连续空闲块 / 碎片热点）</h2>
+    <div id="hotspot" class="muted" style="margin-bottom:10px"></div>
+    <div style="max-height:340px;overflow:auto">
+      <table id="segTable"><thead><tr>
+        <th>段地址</th><th>池</th><th>大小</th><th>块数</th>
+        <th>空闲块</th><th>空闲字节</th><th>最大连续空闲</th><th>段内碎片</th>
+      </tr></thead><tbody></tbody></table>
+    </div>
+  </div>
+</div>
+
+<div id="tooltip" class="tooltip"></div>
+<script src="app.js"></script>
+</body>
+</html>
